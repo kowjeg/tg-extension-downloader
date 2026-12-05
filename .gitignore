@@ -3,3 +3,5 @@ CLAUDE.md
 .vs/
 send-voice/config.txt
 send-voice/*.ogg
+send-circle/config.txt
+send-circle/*.mp4

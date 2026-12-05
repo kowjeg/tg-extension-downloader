@@ -156,12 +156,20 @@ function getMediaName(el, prefix) {
   return parts.join('_');
 }
 
+// Кнопки нужны только у медиа настоящих сообщений. В списке чатов, шапке, поиске, профиле,
+// медиатеке и у вложенных превью (цитата-ответ, веб-страница, файл, стикер, опрос) их быть не должно
+const NESTED_MEDIA = '.EmbeddedMessage, .WebPage, .File, .Poll, .Location, .sticker-media, .Invoice, .invoice-image';
+
+function isMessageMedia(el) {
+  return Boolean(el.closest('.message-content')) && !el.closest(NESTED_MEDIA);
+}
+
 function processMedia() {
   const chatRoot = document.querySelector(
     '.bubbles-inner, .bubbles, .messages-container, #column-center'
   ) || document.body;
 
-  // Фото — в TG Web A img лежит внутри .media-photo
+  // Фото — в TG Web A картинка сообщения лежит внутри .media-inner как img.full-media
   const imgs = chatRoot.querySelectorAll(
     '.media-photo img, .media-album img, .album-item img, img.full-media'
   );
@@ -173,6 +181,7 @@ function processMedia() {
     if (img.closest('.reactions, .reaction, .message-reactions, .reaction-list, .emoji-status, .sticker-emoji')) return;
 
     PROCESSED.add(img);
+    if (!isMessageMedia(img)) return;
     if (img.closest('.Album')) return;
 
     // Берём ближайший медиа-контейнер и вставляем кнопку ПОСЛЕ него (не внутрь),
@@ -191,6 +200,7 @@ function processMedia() {
     if (!isValidSrc(src)) return;
 
     PROCESSED.add(vid);
+    if (!isMessageMedia(vid)) return;
     if (vid.closest('.Album')) return;
 
     const mediaContainer = vid.closest('.RoundVideo, .media-round, .media-video') || vid.parentElement;
@@ -225,6 +235,7 @@ function processMedia() {
   chatRoot.querySelectorAll('.Album').forEach((album) => {
     if (PROCESSED.has(album)) return;
     PROCESSED.add(album);
+    if (!album.closest('.message-content')) return;
 
     const wrap = makeWrap();
     const dl = document.createElement('button');
@@ -263,20 +274,31 @@ function processMedia() {
 
 const FWD_ALBUM_LABEL = '↪ Переслать альбом';
 
-// Элементы альбома по порядку. Видео без загруженного src (не автоплей) пока не умеем
+// Элементы альбома по порядку. Видео без загруженного src (не автоплей) пока не умеем.
+// messageId нужен forward.js: по нему он берёт полную версию фото, а не превью из чата
 function getAlbumItems(album) {
   const items = [];
   for (const item of album.querySelectorAll('.album-item')) {
+    const messageId = albumItemMessageId(item);
     const video = item.querySelector('video');
     const videoSrc = video && (video.src || video.currentSrc);
     const img = item.querySelector('img.full-media');
     const imgSrc = img && (img.src || img.currentSrc);
-    if (isValidSrc(videoSrc)) items.push({ url: videoSrc, kind: 'video' });
+    if (isValidSrc(videoSrc)) items.push({ url: videoSrc, kind: 'video', messageId });
     else if (item.querySelector('.message-media-duration')) return { error: 'Видео не загружено' };
-    else if (isValidSrc(imgSrc)) items.push({ url: imgSrc, kind: 'photo' });
+    else if (isValidSrc(imgSrc)) items.push({ url: imgSrc, kind: 'photo', messageId });
     else return { error: 'Фото не загружено' };
   }
   return items.length ? items : { error: 'Альбом пуст' };
+}
+
+// TG вешает на контейнер элемента альбома id вида album-media-message-<id сообщения>.
+// Дефис перед числом — из getMessageHtmlId(): части склеиваются через '-' (у платных медиа
+// в конце добавляется ещё '-<номер в альбоме>')
+function albumItemMessageId(item) {
+  const id = item.querySelector('[id^="album-media-message"]')?.id;
+  const match = id?.match(/^album-media-message-?(\d+)/);
+  return match ? Number(match[1]) : undefined;
 }
 
 // Сообщения с медиа (в т.ч. неподдерживаемыми) не считаем текстовыми

@@ -21,13 +21,28 @@ const updateListeners = new Set();
 
 const origPostMessage = Worker.prototype.postMessage;
 Worker.prototype.postMessage = function (data, ...rest) {
-  if (!apiWorker && Array.isArray(data?.payloads) && data.payloads.some((p) => (
-    p?.type === 'initApi' || (p?.type === 'callMethod' && API_METHODS.has(p.name))
-  ))) {
-    attachWorker(this);
+  if (Array.isArray(data?.payloads)) {
+    data.payloads.forEach(rememberMediaFormat);
+    if (!apiWorker && data.payloads.some((p) => (
+      p?.type === 'initApi' || (p?.type === 'callMethod' && API_METHODS.has(p.name))
+    ))) {
+      attachWorker(this);
+    }
   }
   return origPostMessage.call(this, data, ...rest);
 };
+
+// Значение ApiMediaFormat.BlobUrl в этой версии TG — берём из его же запросов медиа,
+// чтобы не зависеть от порядка констант в чужом коде
+let blobMediaFormat = 0;
+function rememberMediaFormat(payload) {
+  if (payload?.type !== 'callMethod' || payload.name !== 'downloadMedia') return;
+  const args = payload.args?.[0];
+  // ?size=x — картинка, которую TG показывает в чате: она всегда грузится как Blob
+  if (typeof args?.mediaFormat === 'number' && /^photo\d+\?size=/.test(args.url || '')) {
+    blobMediaFormat = args.mediaFormat;
+  }
+}
 
 function attachWorker(worker) {
   apiWorker = worker;
@@ -64,12 +79,13 @@ function attachWorker(worker) {
 const CHATS = new Map();  // chatId -> ApiChat
 const TEXTS = new Map();  // "chatId|messageId" и "chatId|g<groupedId>" -> { text, entities }
 const GROUPS = new Map(); // "chatId|messageId" -> groupedId (альбом: подпись лежит на одном из сообщений)
-const TEXTS_LIMIT = 5000;
+const PHOTOS = new Map(); // "chatId|messageId" -> { id, isVideo, groupedId } — для полных версий фото
+const CACHE_LIMIT = 5000;
 
 function setLimited(map, key, value) {
   map.delete(key); // переставляем в конец, чтобы старые вытеснялись первыми
   map.set(key, value);
-  if (map.size > TEXTS_LIMIT) map.delete(map.keys().next().value);
+  if (map.size > CACHE_LIMIT) map.delete(map.keys().next().value);
 }
 
 function rememberChat(chat) {
@@ -81,6 +97,8 @@ function rememberMessage(chatId, id, message) {
   if (!chatId || !Number.isInteger(id) || !message) return;
   const { groupedId } = message;
   if (groupedId) setLimited(GROUPS, `${chatId}|${id}`, groupedId);
+  const photo = message.content?.photo;
+  if (photo?.id) setLimited(PHOTOS, `${chatId}|${id}`, { id: photo.id, isVideo: Boolean(photo.isVideo), groupedId });
   const text = message.content?.text;
   if (!text?.text) return;
   const value = { text: text.text, entities: text.entities };
@@ -122,6 +140,203 @@ async function getPostText({ chatId, messageId, domText }) {
   console.log('[TG-FWD] text from page (formatting lost)', chatId, messageId);
   return domText ? { text: domText } : null;
 }
+
+// ---------- Полные версии фото ----------
+// В чате TG показывает уменьшенную копию фото (медиа-хеш `photo<id>?size=x`), а полную отдаёт
+// по хешу `photo<id>` — тот же, которым пользуется при скачивании. Поэтому для пересылки просим
+// полное фото у API-воркера, а картинку из чата оставляем запасным вариантом: если API не
+// ответил, уйдёт превью (как было раньше), а не сорвётся вся пересылка.
+
+// Сведения о фото из сообщения. groupedId нужен, чтобы убедиться, что фото — из нужного альбома
+function photoEntry(message) {
+  const photo = message?.content?.photo;
+  if (!photo?.id) return undefined;
+  return { id: photo.id, isVideo: Boolean(photo.isVideo), groupedId: message.groupedId };
+}
+
+// Числовой id чата: в адресе публичного канала @username, а сообщения TG хранит под числовым id
+async function resolveSourceChat(chatId) {
+  const cached = CHATS.get(chatId);
+  if (cached) return cached;
+
+  const username = chatId.match(/^@(\w{4,})$/)?.[1];
+  if (!username) return undefined;
+
+  // Чат из списка диалогов уже в кэше — ищем по активному username, чтобы не ходить в API
+  for (const chat of CHATS.values()) {
+    const matches = chat.usernames?.some((u) => (
+      u.isActive && u.username?.toLowerCase() === username.toLowerCase()
+    ));
+    if (matches) return chat;
+  }
+
+  try {
+    const res = await callApi('getChatByUsername', [username]);
+    if (res?.chat) {
+      rememberChat(res.chat);
+      return res.chat;
+    }
+  } catch (err) {
+    console.warn('[TG-FWD] не удалось найти чат по username:', chatId, err);
+  }
+  return undefined;
+}
+
+// Сообщения по id: одним запросом, а если в этой версии TG такого метода нет — по одному
+async function fetchMessagesByIds(chat, messageIds) {
+  try {
+    return await callApi('fetchMessagesById', [{ chat, messageIds }]) || [];
+  } catch (err) {
+    console.warn('[TG-FWD] fetchMessagesById не сработал, запрашиваю сообщения по одному:', err);
+  }
+  const messages = [];
+  for (const messageId of messageIds) {
+    try {
+      const res = await callApi('fetchMessage', [{ chat, messageId }]);
+      if (res?.message) messages.push(res.message);
+    } catch (err) {
+      console.warn('[TG-FWD] fetchMessage failed:', messageId, err);
+    }
+  }
+  return messages;
+}
+
+// Фото сообщений: сначала из кэша (TG уже присылал эти сообщения), иначе запросом к API.
+// Возвращает Map messageId -> { id, isVideo, groupedId }
+async function findMessagePhotos(chatId, messageIds) {
+  const photos = new Map();
+  const ids = [...new Set(messageIds)].filter((id) => Number.isInteger(id));
+  if (!chatId || !ids.length) return photos;
+
+  const takeFromCache = (idOfChat) => {
+    ids.forEach((messageId) => {
+      if (photos.has(messageId)) return;
+      const entry = PHOTOS.get(`${idOfChat}|${messageId}`);
+      if (entry) photos.set(messageId, entry);
+    });
+  };
+
+  takeFromCache(chatId);
+  if (photos.size === ids.length) return photos;
+
+  const chat = await resolveSourceChat(chatId);
+  if (!chat) return photos;
+  takeFromCache(chat.id);
+  if (photos.size === ids.length) return photos;
+
+  const missing = ids.filter((id) => !photos.has(id));
+  const messages = await fetchMessagesByIds(chat, missing);
+  messages.forEach((message) => {
+    const entry = photoEntry(message);
+    if (!entry || !Number.isInteger(message?.id)) return;
+    photos.set(message.id, entry);
+    if (message.chatId) setLimited(PHOTOS, `${message.chatId}|${message.id}`, entry);
+  });
+  return photos;
+}
+
+// Полные фото альбома в порядке элементов: photos[i] — фото для media[i] или undefined
+async function findAlbumPhotos(post, media) {
+  const photos = new Array(media.length).fill(undefined);
+  const photoItems = media
+    .map((item, index) => ({ item, index }))
+    .filter(({ item }) => item.kind === 'photo');
+  if (!post?.messageId || !photoItems.length) return photos;
+
+  // Точные id сообщений из DOM. Если TG их не проставил или они одинаковые (так бывает у платных
+  // медиа) — считаем, что сообщения обычного альбома идут подряд от главного
+  let ids = photoItems.map(({ item }) => item.messageId);
+  if (!ids.every((id) => Number.isInteger(id) && id > 0) || new Set(ids).size !== ids.length) {
+    ids = media
+      .map((_, index) => post.messageId + index)
+      .filter((_, index) => media[index].kind === 'photo');
+  }
+  console.log('[TG-FWD] id сообщений альбома:', ids.join(', '));
+
+  const found = await findMessagePhotos(post.chatId, ids);
+  const entries = ids.map((id) => found.get(id));
+  const groupedId = entries[0]?.groupedId;
+  // Все фото должны быть из одного альбома: так мы точно нашли сообщения этого альбома, а не соседние
+  if (!groupedId || entries.some((entry) => entry?.groupedId !== groupedId)) {
+    console.warn('[TG-FWD] фото не сошлись с сообщениями альбома (ids:', ids.join(', '),
+      ', найденные фото:', entries.map((entry) => entry?.id ?? '—').join(', '), '), беру превью из чата');
+    return photos;
+  }
+
+  photoItems.forEach(({ index }, i) => { photos[index] = entries[i]; });
+  return photos;
+}
+
+// Полное фото через API-воркер TG. undefined — не получилось, тогда берём превью из чата
+async function downloadFullPhoto(photo, label, onStatus) {
+  if (!photo || photo.isVideo) return undefined;
+  try {
+    const res = await callApi('downloadMedia', [
+      { url: `photo${photo.id}`, mediaFormat: blobMediaFormat },
+    ], (progress) => {
+      if (typeof progress === 'number') onStatus(`${label} ${Math.round(progress * 100)}% (полное фото)`);
+    });
+    if (res?.dataBlob) {
+      console.log('[TG-FWD] полное фото', photo.id, '—', res.dataBlob.size, 'байт,', res.mimeType);
+      return { blob: res.dataBlob, contentType: res.mimeType };
+    }
+  } catch (err) {
+    console.warn('[TG-FWD] полное фото не скачалось, беру превью из чата:', photo.id, err);
+  }
+  return undefined;
+}
+
+// Отладка: в консоли TG Web A выполнить `await TGDL_DEBUG.probeAlbum()`.
+// Показывает, что расширение видит в первом альбоме на странице и какие полные фото достаются
+function probeAlbum() {
+  const album = document.querySelector('.Album');
+  if (!album) return Promise.resolve({ error: 'на странице нет .Album — открой чат с альбомом' });
+  const messageEl = album.closest('[data-message-id]');
+  const post = {
+    chatId: location.hash.slice(1).split(/[_?]/)[0],
+    messageId: Number(messageEl?.getAttribute('data-message-id')),
+  };
+  const media = [...album.querySelectorAll('.album-item')].map((el) => {
+    const img = el.querySelector('img.full-media');
+    const video = el.querySelector('video');
+    const id = el.querySelector('[id^="album-media-message"]')?.id;
+    return {
+      kind: video ? 'video' : 'photo',
+      messageId: Number(id?.match(/^album-media-message-?(\d+)/)?.[1]) || undefined,
+      preview: img ? { size: `${img.naturalWidth}x${img.naturalHeight}`, src: img.src } : undefined,
+    };
+  });
+  return findAlbumPhotos(post, media).then(async (fullPhotos) => {
+    const full = [];
+    for (const [i, photo] of fullPhotos.entries()) {
+      if (!photo) continue;
+      const downloaded = await downloadFullPhoto(photo, 'probe', () => {});
+      if (!downloaded) {
+        full.push({ index: i, photoId: photo.id, error: 'не скачалось' });
+        continue;
+      }
+      const url = URL.createObjectURL(downloaded.blob);
+      const dims = await readImageMeta(url).catch(() => undefined);
+      URL.revokeObjectURL(url);
+      full.push({
+        index: i,
+        photoId: photo.id,
+        bytes: downloaded.blob.size,
+        size: dims && `${dims.width}x${dims.height}`,
+      });
+    }
+    return {
+      hash: location.hash,
+      messageId: post.messageId,
+      albumMainId: messageEl?.getAttribute('data-album-main-id'),
+      lastId: messageEl?.getAttribute('data-last-message-id'),
+      media,
+      fullPhotos: full,
+    };
+  });
+}
+
+window.TGDL_DEBUG = { ...window.TGDL_DEBUG, probeAlbum };
 
 function callApi(name, args, onCallback) {
   return callApiMany([{ name, args, onCallback }])[0];
@@ -218,7 +433,6 @@ function pickTarget() {
 
     const close = (chat) => {
       overlay.remove();
-      if (chat) saveRecent(chat);
       resolve(chat ? { chat, withSource: withSourceInput.checked } : null);
     };
 
@@ -271,7 +485,7 @@ function pickTarget() {
       try {
         const res = await callApi('getChatByUsername', [username]);
         if (!res?.chat) throw new Error('не найдено');
-        close(res.chat);
+        close({ ...res.chat, title: res.chat.title || `@${username}` });
       } catch (err) {
         list.textContent = 'Не найдено: ' + err.message;
       }
@@ -284,6 +498,30 @@ function pickTarget() {
     loadChats()
       .then((res) => { chats = res; render(); })
       .catch((err) => { loadError = err.message; render(); });
+  });
+}
+
+function confirmForward(chat) {
+  return new Promise((resolve) => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'tg-fwd-confirm';
+    dialog.innerHTML = `
+      <form method="dialog" class="tg-fwd-modal">
+        <div class="tg-fwd-head"></div>
+        <div class="tg-fwd-actions">
+          <button class="tg-fwd-cancel" value="cancel" autofocus>Отмена</button>
+          <button class="tg-dl-btn" value="send">Переслать</button>
+        </div>
+      </form>`;
+    const question = `Точно переслать в «${chat.title || chat.id}»?`;
+    dialog.querySelector('.tg-fwd-head').textContent = question;
+    dialog.setAttribute('aria-label', question);
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      resolve(dialog.returnValue === 'send');
+    }, { once: true });
+    document.body.appendChild(dialog);
+    dialog.showModal();
   });
 }
 
@@ -562,11 +800,13 @@ function joinTexts(source, text) {
 const CAPTION_LIMIT = 1024;
 
 // kind: 'circle' | 'video' | 'photo' | 'voice' | 'text' | 'album'.
-// Для альбома items — [{ url, kind: 'photo' | 'video' }]. post — { chatId, messageId, domText } исходного поста
+// Для альбома items — [{ url, kind: 'photo' | 'video', messageId? }].
+// post — { chatId, messageId, domText } исходного поста
 async function forward({ url, kind, items, post }, onStatus) {
   const picked = await pickTarget();
-  if (!picked) { onStatus('Отменено', 'idle'); return; }
+  if (!picked || !await confirmForward(picked.chat)) { onStatus('Отменено', 'idle'); return; }
   const target = picked.chat;
+  saveRecent(target);
 
   const source = picked.withSource && post ? buildSourceText(post) : null;
   // У кружков подписи не бывает — строку источника шлём отдельным сообщением перед кружком
@@ -584,14 +824,29 @@ async function forward({ url, kind, items, post }, onStatus) {
     await sendBatch(target, [{ text: source.text, entities: source.entities }], onStatus);
   }
 
-  const media = kind === 'album' ? items : [{ url, kind }];
+  // Копия items: дальше к ним добавляются id сообщений, объекты из content.js не трогаем
+  const media = (kind === 'album' ? items : [{ url, kind }]).map((item) => ({ ...item }));
+
+  // В чате TG показывает уменьшенные фото — для пересылки достаём полные версии
+  let fullPhotos = [];
+  if (kind === 'album') {
+    if (media.some((item) => item.kind === 'photo')) onStatus('Ищу полные версии фото…');
+    fullPhotos = await findAlbumPhotos(post, media);
+  } else if (kind === 'photo' && post?.messageId) {
+    onStatus('Ищу полную версию фото…');
+    const photos = await findMessagePhotos(post.chatId, [post.messageId]);
+    fullPhotos = [photos.get(post.messageId)];
+  }
+
   const attachments = [];
   const cleanups = [];
   try {
     for (const [i, item] of media.entries()) {
       const label = media.length > 1 ? `Скачиваю ${i + 1}/${media.length}` : 'Скачиваю';
       onStatus(`${label}…`);
-      const { blob, contentType } = await fetchMedia(item.url, (p) => onStatus(`${label} ${p}%`));
+      const fullPhoto = item.kind === 'photo' ? await downloadFullPhoto(fullPhotos[i], label, onStatus) : undefined;
+      if (item.kind === 'photo') console.log('[TG-FWD] фото', i + 1, fullPhoto ? '— полное' : '— превью из чата');
+      const { blob, contentType } = fullPhoto || await fetchMedia(item.url, (p) => onStatus(`${label} ${p}%`));
       const { attachment, cleanup } = await buildAttachment(item.kind, blob, contentType);
       attachments.push(attachment);
       cleanups.push(cleanup);

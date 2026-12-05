@@ -52,6 +52,21 @@
   border-radius: 10px;
 }
 .tg-fwd-head { font-size: 15px; font-weight: 600; }
+.tg-fwd-confirm {
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  border: none;
+  border-radius: 10px;
+  background: #212121;
+  font-family: sans-serif;
+}
+.tg-fwd-confirm::backdrop { background: rgba(0, 0, 0, 0.5); }
+.tg-fwd-confirm .tg-fwd-modal { box-sizing: border-box; margin: 0; overflow-y: auto; }
+.tg-fwd-confirm .tg-fwd-head { overflow-wrap: anywhere; }
+.tg-fwd-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+.tg-fwd-actions .tg-dl-btn { margin: 0; padding: 6px 12px; font-size: 14px; }
 .tg-fwd-search {
   padding: 8px 10px;
   background: #2c2c2c;
